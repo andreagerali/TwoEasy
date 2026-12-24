@@ -4,6 +4,7 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, shell, clipboard, nativeImage
 const path = require('path');
 const { pathToFileURL } = require('url');
 const fs = require('fs/promises');
+const { watchFile, unwatchFile } = require('fs');
 
 let win = null;
 let pendingFile = null; // file passed on the command line (double-click on a .md)
@@ -141,16 +142,28 @@ async function exists(p) { try { await fs.access(p); return true; } catch (e) { 
 
 function send(channel, ...args) { if (win) win.webContents.send(channel, ...args); }
 
+// Text of a file, or null if it is binary (image, exe, docx...) = a NUL byte in the first 8 KB.
+// Text that is not UTF-8 (old ANSI files) is read as Windows-1252 and saved back as UTF-8.
+async function readText(filePath) {
+  const buf = await fs.readFile(filePath);
+  if (buf.subarray(0, 8192).includes(0)) return null;
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+  catch (e) { return new TextDecoder('windows-1252').decode(buf); }
+}
+
+// Watches the open document for changes made by other programs. Polling (watchFile) and not fs.watch:
+// many programs replace the file instead of rewriting it, and fs.watch loses track of it then.
+let watchedPath = null;
+function watchDocument(filePath) {
+  if (filePath === watchedPath) return;
+  if (watchedPath) unwatchFile(watchedPath);
+  watchedPath = filePath;
+  if (filePath) watchFile(filePath, { interval: 1000 }, () => send('file:changed'));
+}
+
 async function openPath(filePath) {
   try {
-    const buf = await fs.readFile(filePath);
-    // Binary file (image, exe, docx...) = a NUL byte in the first 8 KB. Text that is not UTF-8
-    // (old ANSI files) is read as Windows-1252 and saved back as UTF-8.
-    let text = null;
-    if (!buf.subarray(0, 8192).includes(0)) {
-      try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
-      catch (e) { text = new TextDecoder('windows-1252').decode(buf); }
-    }
+    const text = await readText(filePath);
     if (text === null) {
       dialog.showMessageBox(win, { type: 'info', title: 'TwoEasy', message: 'File not supported',
         detail: `${path.basename(filePath)} is not a text file, so TwoEasy cannot show it.` });
@@ -301,8 +314,16 @@ function buildMenu() {
 ipcMain.handle('settings:get', () => settings);
 ipcMain.handle('settings:set', (_e, key, value) => { setSetting(key, value); if (key === 'layout' || key === 'outline') buildMenu(); });
 
-ipcMain.handle('file:save', async (_e, { path: filePath, text, ext = 'md' }) => {
+// `expected` is the text the page last saw on disk (line endings as \n). If the file holds something
+// else by now, nothing is written: the page gets { conflict } with the text on disk and asks the user.
+ipcMain.handle('file:save', async (_e, { path: filePath, text, expected, ext = 'md' }) => {
   let target = filePath;
+  if (target) {
+    let onDisk;
+    try { onDisk = await readText(target); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; } // deleted meanwhile: save creates it again
+    if (onDisk !== undefined && (onDisk === null || onDisk.replace(/\r\n?/g, '\n') !== expected)) return { conflict: true, text: onDisk };
+  }
   if (!target) {
     const { canceled, filePath: chosen } = await dialog.showSaveDialog(win, {
       defaultPath: `untitled.${ext}`, filters: saveFiltersFor(ext),
@@ -312,7 +333,21 @@ ipcMain.handle('file:save', async (_e, { path: filePath, text, ext = 'md' }) => 
   }
   await fs.writeFile(target, text, 'utf8');
   addRecent(target);
-  return target;
+  return { path: target };
+});
+
+ipcMain.handle('file:read', async (_e, filePath) => { try { return await readText(filePath); } catch (e) { return null; } });
+ipcMain.handle('file:watch', (_e, filePath) => watchDocument(filePath));
+
+// The file changed on disk while the page has unsaved changes. Returns 'mine', 'disk' or 'later'.
+ipcMain.handle('file:askConflict', async (_e, filePath) => {
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'warning', title: 'TwoEasy', noLink: true,
+    buttons: ['Keep my version', 'Load the version on disk', 'Decide later'], defaultId: 2, cancelId: 2,
+    message: `${path.basename(filePath)} was changed by another program`,
+    detail: 'You also have unsaved changes here.\n\nKeep my version: the next save replaces the file on disk.\nLoad the version on disk: your unsaved changes are lost.\nDecide later: nothing is saved until you choose.',
+  });
+  return ['mine', 'disk', 'later'][response];
 });
 
 ipcMain.handle('file:saveAs', async (_e, { path: filePath, text, ext = 'md' }) => {

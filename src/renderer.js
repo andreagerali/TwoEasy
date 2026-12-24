@@ -11,7 +11,9 @@ const outlineList = $('outline-list');
 const T = TwoEasyText;
 
 // ---------- document state ----------
-const doc = { path: null, savedText: '', eol: '\n' };
+// savedText: the text last seen on disk. conflict: newer text on disk while there are unsaved changes here.
+// asked: the conflict text the user answered "Decide later" to.
+const doc = { path: null, savedText: '', eol: '\n', conflict: null, asked: null };
 let settings = { theme: 'light', editorFontSize: 14, syncScroll: true, autosave: false, layout: 'split', outline: false };
 let lastHeadings = [];
 
@@ -21,7 +23,7 @@ window.__isDirty = isDirty;
 function refreshStatus() {
   const name = doc.path ? doc.path.split(/[\\/]/).pop() : 'Untitled';
   $('status-file').textContent = doc.path || 'Untitled';
-  $('status-dirty').textContent = isDirty() ? '● unsaved' : '';
+  $('status-dirty').textContent = doc.conflict !== null ? '● unsaved, file changed on disk' : isDirty() ? '● unsaved' : '';
   $('status-autosave').hidden = !settings.autosave;
   document.title = `${isDirty() ? '• ' : ''}${name} — TwoEasy`;
   const words = T.counts(editor.value).words;
@@ -31,13 +33,17 @@ function refreshStatus() {
 // The textarea always holds \n. Files keep their own line ending (CRLF, CR): it is detected here and
 // put back when saving, so opening a Windows file does not count as a change.
 function detectEol(text) { return text.includes('\r\n') ? '\r\n' : text.includes('\r') ? '\r' : '\n'; }
+function normalizeEol(text) { return text.replace(/\r\n?/g, '\n'); }
 function toDisk(text) { return doc.eol === '\n' ? text : text.replace(/\n/g, doc.eol); }
 
 function loadDocument(path, text, eol) {
   doc.eol = eol || detectEol(text);
-  text = text.replace(/\r\n?/g, '\n');
+  text = normalizeEol(text);
   doc.path = path;
   doc.savedText = text;
+  doc.conflict = null;
+  doc.asked = null;
+  window.api.watchFile(path);
   editor.value = text;
   editor.setSelectionRange(0, 0);
   editor.scrollTop = 0;
@@ -46,7 +52,11 @@ function loadDocument(path, text, eol) {
   render();
   refreshStatus();
   if (code) code.focus();
-  else if (wys) { wys.setMarkdown(TwoEasyMath.escapeLiteralDollars(text)); wys.focus(); }
+  else if (wys) {
+    wys.setMarkdown(TwoEasyMath.escapeLiteralDollars(text));
+    wysLoaded = { md: fromWysiwyg(wys.getMarkdown()), source: text };
+    wys.focus();
+  }
   else editor.focus();
 }
 
@@ -129,6 +139,9 @@ function formatJson() {
 // The right pane becomes editable; the source pane follows but is read-only meanwhile.
 let wys = null;
 let wysStarting = false;
+// The visual editor reports a loaded text back in its own formatting ("* a" as "- a"). While the user has
+// not changed anything, the original source stands: loading a file must not count as an edit.
+let wysLoaded = null;
 const altBySrc = new Map();
 
 // Markdown coming back from the WYSIWYG editor, normalised to what the source pane expects.
@@ -148,12 +161,14 @@ async function enterWysiwyg() {
     editor.readOnly = true;
     // The WYSIWYG editor keeps an image's size ratio where the alt text was: remember the alt texts.
     altBySrc.clear();
+    wysLoaded = null;
     for (const m of editor.value.matchAll(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g)) altBySrc.set(m[2], m[1]);
     wys = await window.TwoEasyWysiwyg.create({
       root: $('wysiwyg'),
       markdown: TwoEasyMath.escapeLiteralDollars(editor.value),
       onChange: (md) => {
-        const text = fromWysiwyg(md);
+        let text = fromWysiwyg(md);
+        if (wysLoaded && text === wysLoaded.md) text = wysLoaded.source;
         if (text === editor.value) return;
         editor.value = text;
         refreshStatus();
@@ -201,17 +216,102 @@ async function newDocument() {
   loadDocument(null, '');
 }
 
-async function save() {
-  const saved = await window.api.save({ path: doc.path, text: toDisk(editor.value), ext: currentExt() });
-  if (saved) { doc.path = saved; doc.savedText = editor.value; refreshStatus(); }
-  return !!saved;
+// Saves and disk checks run one at a time, so a check never mistakes our own save for someone else's change.
+let diskQueue = Promise.resolve();
+function queued(fn) {
+  const run = diskQueue.then(fn);
+  diskQueue = run.catch(() => {});
+  return run;
 }
-window.__saveForClose = save;
 
-async function saveAs() {
-  const saved = await window.api.saveAs({ path: doc.path, text: toDisk(editor.value), ext: currentExt() });
+function save({ auto = false } = {}) { return queued(() => doSave(auto)); }
+async function doSave(auto) {
+  if (auto && (!doc.path || !isDirty())) return true;
+  for (;;) {
+    const text = editor.value;
+    const path = doc.path;
+    let res;
+    try { res = await window.api.save({ path, text: toDisk(text), expected: doc.savedText, ext: currentExt() }); }
+    catch (err) { console.error(err); flashStatus('Cannot save the file'); return false; }
+    if (doc.path !== path) return false; // another document was opened meanwhile
+    if (!res) return false;
+    if (res.conflict) {
+      // Already asked about this very text: autosave stays quiet, Ctrl+S asks again.
+      if (auto && res.text !== null && doc.asked === normalizeEol(res.text)) return false;
+      const choice = await resolveConflict(res.text);
+      if (choice === 'mine') continue;
+      return choice === 'disk';
+    }
+    doc.path = res.path;
+    doc.savedText = text;
+    doc.conflict = null;
+    window.api.watchFile(doc.path);
+    refreshStatus();
+    return true;
+  }
+}
+window.__saveForClose = () => save();
+
+// ---------- the file changed on disk (another program, an AI agent...) ----------
+
+// Asks which version to keep. 'mine' accepts the disk text as seen, so the next save replaces it.
+async function resolveConflict(diskText) {
+  if (diskText === null) { flashStatus('Not saved: the file on disk is no longer text'); return 'later'; }
+  const path = doc.path;
+  const choice = await window.api.askConflict(path);
+  if (doc.path !== path) return 'later';
+  if (choice === 'mine') { doc.savedText = normalizeEol(diskText); doc.conflict = null; }
+  else if (choice === 'disk') reloadFromDisk(diskText);
+  else doc.conflict = doc.asked = normalizeEol(diskText);
+  refreshStatus();
+  return choice;
+}
+
+// Replaces the text keeping cursor, scroll and focus where they were.
+function reloadFromDisk(text) {
+  const focused = document.activeElement;
+  const { selectionStart, selectionEnd, scrollTop } = editor;
+  const codeTop = code ? code.scroller.scrollTop : 0;
+  const previewTop = previewPane.scrollTop;
+  loadDocument(doc.path, text);
+  editor.setSelectionRange(selectionStart, selectionEnd);
+  if (focused && focused !== document.body && focused.isConnected) focused.focus({ preventScroll: true });
+  const restore = () => { editor.scrollTop = scrollTop; previewPane.scrollTop = previewTop; if (code) code.scroller.scrollTop = codeTop; };
+  restore();
+  requestAnimationFrame(restore);
+}
+
+async function checkDisk() {
+  const path = doc.path;
+  if (!path) return;
+  const raw = await window.api.readFile(path);
+  if (raw === null || doc.path !== path) return; // deleted, locked or binary: keep what we have
+  const text = normalizeEol(raw);
+  if (text === doc.savedText) { // our own save, or only the line endings changed
+    if (text.includes('\n')) doc.eol = detectEol(raw);
+    doc.conflict = null;
+    refreshStatus();
+  } else if (text === editor.value) { // same edit on both sides
+    doc.savedText = text;
+    doc.conflict = null;
+    refreshStatus();
+  } else if (!isDirty()) {
+    reloadFromDisk(raw);
+    flashStatus('Reloaded: the file changed on disk');
+  } else { // like VS Code: do not interrupt the typing, only show it; saving is what asks
+    doc.conflict = text;
+    refreshStatus();
+  }
+}
+window.api.on('file:changed', () => queued(checkDisk));
+
+function saveAs() { return queued(doSaveAs); }
+async function doSaveAs() {
+  const text = editor.value;
+  const saved = await window.api.saveAs({ path: doc.path, text: toDisk(text), ext: currentExt() });
   if (saved) {
-    doc.path = saved; doc.savedText = editor.value; refreshStatus();
+    doc.path = saved; doc.savedText = text; doc.conflict = null; refreshStatus();
+    window.api.watchFile(saved);
     const lang = languageFor(saved, editor.value);
     if (lang !== codeLanguage) loadDocument(saved, editor.value, doc.eol); // extension changed: switch mode
   }
@@ -220,7 +320,7 @@ async function saveAs() {
 let autosaveTimer = null;
 function scheduleAutosave() {
   clearTimeout(autosaveTimer);
-  if (settings.autosave && doc.path && isDirty()) autosaveTimer = setTimeout(save, 2000);
+  if (settings.autosave && doc.path && isDirty()) autosaveTimer = setTimeout(() => save({ auto: true }), 2000);
 }
 
 // ---------- Markdown → HTML ----------
@@ -958,7 +1058,7 @@ const NOT_FOR_CODE = new Set(['print', 'exportPdf', 'exportPng', 'exportHtml', '
 const commands = {
   new: newDocument,
   open: () => window.api.openDialog(),
-  save,
+  save: () => save(),
   saveAs,
   formatJson,
   print: () => window.api.print({ html: exportHtml('print') }),
@@ -1073,7 +1173,7 @@ window.__smokeWysiwyg = async () => {
 window.__smokeEdits = () => {
   const out = {};
   const original = editor.value;
-  editor.setSelectionRange(2, 11); // "TwoEasy" in the title
+  editor.setSelectionRange(2, 9); // "TwoEasy" in the title
   commands.format('bold'); out.bold = editor.value.startsWith('# **TwoEasy** test');
   commands.format('bold'); out.unbold = editor.value === original;
   editor.setSelectionRange(2, 2);

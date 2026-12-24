@@ -8,6 +8,9 @@ contextBridge.exposeInMainWorld('api', {
   setSetting: (key, value) => ipcRenderer.invoke('settings:set', key, value),
   save: (payload) => ipcRenderer.invoke('file:save', payload),
   saveAs: (payload) => ipcRenderer.invoke('file:saveAs', payload),
+  readFile: (path) => ipcRenderer.invoke('file:read', path),
+  watchFile: (path) => ipcRenderer.invoke('file:watch', path),
+  askConflict: (path) => ipcRenderer.invoke('file:askConflict', path),
   openDialog: () => ipcRenderer.invoke('dialog:open'),
   saveImage: (payload) => ipcRenderer.invoke('image:save', payload),
   htmlPreview: (payload) => ipcRenderer.invoke('html:preview', payload),
@@ -23,9 +26,9 @@ contextBridge.exposeInMainWorld('api', {
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   setAlwaysOnTop: (on) => ipcRenderer.invoke('window:alwaysOnTop', on),
 
-  // events from main: 'cmd' (name, arg) for menu commands, 'setting' (key, value), 'file:opened'
+  // events from main: 'cmd' (name, arg) for menu commands, 'setting' (key, value), 'file:opened', 'file:changed' (on disk)
   on: (channel, handler) => {
-    if (!['file:opened', 'cmd', 'setting'].includes(channel)) return;
+    if (!['file:opened', 'file:changed', 'cmd', 'setting'].includes(channel)) return;
     ipcRenderer.on(channel, (_e, ...args) => handler(...args));
   },
 });

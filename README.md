@@ -30,6 +30,9 @@ Downloaded as a file, `.\install.ps1 -Silent` skips the installer wizard.
 **Document**
 - Open, Save, Save As, Open Recent (last 10), reopen last file at start (File menu, switchable)
 - Save automatically (File menu): saves 2 s after the last change
+- Files changed by another program (an AI agent, a sync tool) reload by themselves within about a second. If you have
+  unsaved changes, the status bar says so and the next save, automatic or not, asks before replacing the newer file:
+  keep my version, load the version on disk, or decide later
 - Outline panel (Ctrl+Shift+O): click a heading to jump there
 - Word count: click the counter in the status bar
 
